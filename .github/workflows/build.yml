@@ -1,4 +1,4 @@
-name: Torche APK v2.1
+name: Torche APK v2.2
 on:
   push:
   workflow_dispatch:
@@ -198,7 +198,11 @@ jobs:
           cat > app/src/main/java/mg/syritis/torche/ShakeService.kt <<'FIN_FICHIER'
           package mg.syritis.torche
 
-          import android.app.*
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
           import android.content.BroadcastReceiver
           import android.content.Context
           import android.content.Intent
@@ -208,21 +212,60 @@ jobs:
           import android.hardware.SensorEvent
           import android.hardware.SensorEventListener
           import android.hardware.SensorManager
-          import android.os.*
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.os.SystemClock
+          import android.os.VibrationEffect
+          import android.os.Vibrator
           import kotlin.math.sqrt
 
           class ShakeService : Service(), SensorEventListener {
               companion object { var actif = false }
 
               private val secousses = ArrayDeque<Long>()
+              private var dernier = 0L
+              private var verrou: PowerManager.WakeLock? = null
               private val prefs by lazy { getSharedPreferences("torche", 0) }
 
               // Certains téléphones coupent le capteur à l'extinction : on le réabonne
               private val ecran = object : BroadcastReceiver() {
-                  override fun onReceive(c: Context?, i: Intent?) = ecouter()
+                  override fun onReceive(c: Context?, i: Intent?) {
+                      ecouter()
+                  }
               }
 
               private fun ecouter() {
+                  val sm = getSystemService(SensorManager::class.java)
+                  sm.unregisterListener(this)
+                  val capteur = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER, true)
+                      ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+                  sm.registerListener(this, capteur, SensorManager.SENSOR_DELAY_UI, 0)
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  Torch.init(this)
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("shake", "Détection", NotificationManager.IMPORTANCE_LOW))
+                  val stop = PendingIntent.getService(this, 1,
+                      Intent(this, ShakeService::class.java).setAction("STOP"),
+                      PendingIntent.FLAG_IMMUTABLE)
+                  val n = Notification.Builder(this, "shake")
+                      .setSmallIcon(R.drawable.ic_torche)
+                      .setContentTitle("Torche prête")
+                      .setContentText("Secouez 4 fois pour allumer ou éteindre")
+                      .addAction(Notification.Action.Builder(null, "Arrêter", stop).build())
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 34)
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  else startForeground(1, n)
+
+                  // Garde le processeur éveillé, écran éteint
+                  verrou = getSystemService(PowerManager::class.java)
+                      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "torche:shake")
+                      .apply { acquire() }
                   ecouter()
                   registerReceiver(ecran, IntentFilter(Intent.ACTION_SCREEN_OFF))
                   actif = true
@@ -242,15 +285,17 @@ jobs:
               }
 
               override fun onSensorChanged(e: SensorEvent) {
-                  val (x, y, z) = e.values
+                  val x = e.values[0]
+                  val y = e.values[1]
+                  val z = e.values[2]
                   val g = sqrt(x * x + y * y + z * z) / SensorManager.GRAVITY_EARTH
                   if (g < prefs.getFloat("seuil", 2.7f)) return
                   val t = SystemClock.elapsedRealtime()
-                  if (t - dernier < 1000) return                    // pause après action
+                  if (t - dernier < 1000) return                        // pause après action
                   if (t - (secousses.lastOrNull() ?: 0L) < 150) return  // même secousse
                   secousses.addLast(t)
                   while (t - secousses.first() > 2500) secousses.removeFirst()
-                  if (secousses.size < 4) return                    // 4 en 2,5 secondes
+                  if (secousses.size < 4) return                        // 4 en 2,5 secondes
                   secousses.clear()
                   dernier = t
                   Torch.regler(this, !Torch.allumee, prefs.getInt("action", Torch.FIXE))
