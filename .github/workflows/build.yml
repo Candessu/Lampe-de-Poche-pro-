@@ -21,8 +21,8 @@ jobs:
                   applicationId = "mg.syritis.torche"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -39,6 +39,8 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
               <uses-permission android:name="android.permission.WAKE_LOCK"/>
               <uses-permission android:name="android.permission.VIBRATE"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
               <application android:label="Torche" android:icon="@drawable/ic_torche"
                   android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
@@ -52,8 +54,32 @@ jobs:
                       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                           android:value="Allumer la torche en secouant le telephone"/>
                   </service>
+                  <receiver android:name=".BootReceiver" android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                      </intent-filter>
+                  </receiver>
               </application>
           </manifest>
+          FIN_FICHIER
+          mkdir -p app/src/main/java/mg/syritis/torche
+          cat > app/src/main/java/mg/syritis/torche/BootReceiver.kt <<'FIN_FICHIER'
+          package mg.syritis.torche
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          // Relance la détection après un redémarrage ou une mise à jour
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  val ok = i.action == Intent.ACTION_BOOT_COMPLETED ||
+                      i.action == Intent.ACTION_MY_PACKAGE_REPLACED
+                  if (ok && c.getSharedPreferences("torche", 0).getBoolean("actif", false))
+                      c.startForegroundService(Intent(c, ShakeService::class.java))
+              }
+          }
           FIN_FICHIER
           mkdir -p app/src/main/java/mg/syritis/torche
           cat > app/src/main/java/mg/syritis/torche/MainActivity.kt <<'FIN_FICHIER'
@@ -61,6 +87,9 @@ jobs:
 
           import android.app.Activity
           import android.content.Intent
+          import android.net.Uri
+          import android.os.PowerManager
+          import android.provider.Settings
           import android.os.Build
           import android.os.Bundle
           import android.view.Gravity
@@ -105,8 +134,23 @@ jobs:
                   service = ajouter("") {
                       val i = Intent(this, ShakeService::class.java)
                       if (ShakeService.actif) startService(i.setAction("STOP"))
-                      else startForegroundService(i)
+                      else {
+                          startForegroundService(i)
+                          // Indispensable pour que le système ne coupe pas le service
+                          val pm = getSystemService(PowerManager::class.java)
+                          if (!pm.isIgnoringBatteryOptimizations(packageName))
+                              startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                  Uri.parse("package:$packageName")))
+                      }
                       service.postDelayed({ afficher() }, 300)
+                  }
+
+                  val noms = arrayOf("Lampe", "SOS", "Stroboscope")
+                  lateinit var choix: Button
+                  fun libelle() = "Agitation : " + noms[prefs.getInt("action", Torch.FIXE)]
+                  choix = ajouter(libelle()) {
+                      prefs.edit().putInt("action", (prefs.getInt("action", 0) + 1) % 3).apply()
+                      choix.text = libelle()
                   }
 
                   // Curseur à droite = plus sensible (seuil de 4,0 g à 1,5 g)
@@ -136,6 +180,11 @@ jobs:
               override fun onResume() {
                   super.onResume()
                   Torch.onChange = { afficher() }
+                  // Relance le service s'il a été tué par le système
+                  if (!ShakeService.actif &&
+                      getSharedPreferences("torche", 0).getBoolean("actif", false))
+                      startForegroundService(Intent(this, ShakeService::class.java))
+                  service.postDelayed({ afficher() }, 300)
                   afficher()
               }
 
@@ -150,7 +199,10 @@ jobs:
           package mg.syritis.torche
 
           import android.app.*
+          import android.content.BroadcastReceiver
+          import android.content.Context
           import android.content.Intent
+          import android.content.IntentFilter
           import android.content.pm.ServiceInfo
           import android.hardware.Sensor
           import android.hardware.SensorEvent
@@ -162,66 +214,46 @@ jobs:
           class ShakeService : Service(), SensorEventListener {
               companion object { var actif = false }
 
-              private var nombre = 0
-              private var precedent = 0L
-              private var dernier = 0L
-              private var verrou: PowerManager.WakeLock? = null
+              private val secousses = ArrayDeque<Long>()
+              private val prefs by lazy { getSharedPreferences("torche", 0) }
 
-              override fun onCreate() {
-                  super.onCreate()
-                  Torch.init(this)
-                  val nm = getSystemService(NotificationManager::class.java)
-                  nm.createNotificationChannel(
-                      NotificationChannel("shake", "Détection", NotificationManager.IMPORTANCE_LOW))
-                  val stop = PendingIntent.getService(this, 1,
-                      Intent(this, ShakeService::class.java).setAction("STOP"),
-                      PendingIntent.FLAG_IMMUTABLE)
-                  val n = Notification.Builder(this, "shake")
-                      .setSmallIcon(R.drawable.ic_torche)
-                      .setContentTitle("Torche prête")
-                      .setContentText("Secouez 4 fois pour allumer ou éteindre")
-                      .addAction(Notification.Action.Builder(null, "Arrêter", stop).build())
-                      .build()
-                  if (Build.VERSION.SDK_INT >= 34)
-                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                  else startForeground(1, n)
+              // Certains téléphones coupent le capteur à l'extinction : on le réabonne
+              private val ecran = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context?, i: Intent?) = ecouter()
+              }
 
-                  // Garde le capteur actif écran éteint
-                  verrou = getSystemService(PowerManager::class.java)
-                      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "torche:shake")
-                      .apply { acquire() }
-                  val sm = getSystemService(SensorManager::class.java)
-                  sm.registerListener(this, sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER),
-                      SensorManager.SENSOR_DELAY_GAME)
+              private fun ecouter() {
+                  ecouter()
+                  registerReceiver(ecran, IntentFilter(Intent.ACTION_SCREEN_OFF))
                   actif = true
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   if (intent?.action == "STOP") {
                       Torch.regler(this, false)
+                      prefs.edit().putBoolean("actif", false).apply()
                       actif = false
                       stopSelf()
                       Torch.onChange?.invoke()
                       return START_NOT_STICKY
                   }
+                  prefs.edit().putBoolean("actif", true).apply()
                   return START_STICKY
               }
 
               override fun onSensorChanged(e: SensorEvent) {
                   val (x, y, z) = e.values
                   val g = sqrt(x * x + y * y + z * z) / SensorManager.GRAVITY_EARTH
-                  val seuil = getSharedPreferences("torche", 0).getFloat("seuil", 2.7f)
-                  if (g < seuil) return
+                  if (g < prefs.getFloat("seuil", 2.7f)) return
                   val t = SystemClock.elapsedRealtime()
-                  if (t - dernier < 1000) return          // pause après un basculement
-                  if (nombre > 0 && t - precedent < 150) return   // même secousse
-                  // La série repart de zéro après une pause trop longue
-                  nombre = if (t - precedent > 600) 1 else nombre + 1
-                  precedent = t
-                  if (nombre < 4) return
-                  nombre = 0
+                  if (t - dernier < 1000) return                    // pause après action
+                  if (t - (secousses.lastOrNull() ?: 0L) < 150) return  // même secousse
+                  secousses.addLast(t)
+                  while (t - secousses.first() > 2500) secousses.removeFirst()
+                  if (secousses.size < 4) return                    // 4 en 2,5 secondes
+                  secousses.clear()
                   dernier = t
-                  Torch.basculer(this)
+                  Torch.regler(this, !Torch.allumee, prefs.getInt("action", Torch.FIXE))
                   @Suppress("DEPRECATION")
                   getSystemService(Vibrator::class.java)
                       .vibrate(VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE))
@@ -232,6 +264,7 @@ jobs:
 
               override fun onDestroy() {
                   getSystemService(SensorManager::class.java).unregisterListener(this)
+                  unregisterReceiver(ecran)
                   verrou?.release()
                   actif = false
                   super.onDestroy()
