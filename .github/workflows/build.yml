@@ -1,4 +1,4 @@
-name: Torche APK v2.2
+name: Torche APK v3.0
 on:
   push:
   workflow_dispatch:
@@ -21,8 +21,8 @@ jobs:
                   applicationId = "mg.syritis.torche"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "3.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -88,103 +88,54 @@ jobs:
           import android.app.Activity
           import android.content.Intent
           import android.net.Uri
-          import android.os.PowerManager
-          import android.provider.Settings
           import android.os.Build
           import android.os.Bundle
+          import android.os.PowerManager
+          import android.provider.Settings
           import android.view.Gravity
-          import android.widget.*
+          import android.widget.Button
+          import android.widget.FrameLayout
 
           class MainActivity : Activity() {
               private lateinit var bouton: Button
-              private lateinit var service: Button
 
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
                   Torch.init(this)
-                  val prefs = getSharedPreferences("torche", 0)
-                  val page = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      gravity = Gravity.CENTER_HORIZONTAL
-                      setPadding(60, 60, 60, 60)
+                  bouton = Button(this).apply {
+                      textSize = 28f
+                      setOnClickListener { Torch.basculer(this@MainActivity) }
                   }
-                  fun texte(t: String) = page.addView(TextView(this).apply {
-                      text = t; textSize = 16f; setPadding(0, 40, 0, 10)
-                  })
-                  fun ajouter(t: String, action: () -> Unit) = Button(this).also {
-                      it.text = t
-                      it.setOnClickListener { action() }
-                      page.addView(it, LinearLayout.LayoutParams(-1, -2))
-                  }
-                  fun curseur(max: Int, valeur: Int, change: (Int) -> Unit) =
-                      page.addView(SeekBar(this).apply {
-                          this.max = max; progress = valeur
-                          setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                              override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { if (u) change(p) }
-                              override fun onStartTrackingTouch(s: SeekBar?) {}
-                              override fun onStopTrackingTouch(s: SeekBar?) {}
-                          })
-                      }, LinearLayout.LayoutParams(-1, -2))
+                  val page = FrameLayout(this)
+                  page.addView(bouton, FrameLayout.LayoutParams(700, 700, Gravity.CENTER))
+                  setContentView(page)
 
-                  bouton = ajouter("") { Torch.basculer(this) }
-                  bouton.textSize = 26f
-                  bouton.minHeight = 400
-                  ajouter("SOS") { Torch.regler(this, true, Torch.SOS) }
-                  ajouter("Stroboscope") { Torch.regler(this, true, Torch.STROBE) }
-                  service = ajouter("") {
-                      val i = Intent(this, ShakeService::class.java)
-                      if (ShakeService.actif) startService(i.setAction("STOP"))
-                      else {
-                          startForegroundService(i)
-                          // Indispensable pour que le système ne coupe pas le service
-                          val pm = getSystemService(PowerManager::class.java)
-                          if (!pm.isIgnoringBatteryOptimizations(packageName))
-                              startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                  Uri.parse("package:$packageName")))
-                      }
-                      service.postDelayed({ afficher() }, 300)
-                  }
-
-                  val noms = arrayOf("Lampe", "SOS", "Stroboscope")
-                  lateinit var choix: Button
-                  fun libelle() = "Agitation : " + noms[prefs.getInt("action", Torch.FIXE)]
-                  choix = ajouter(libelle()) {
-                      prefs.edit().putInt("action", (prefs.getInt("action", 0) + 1) % 3).apply()
-                      choix.text = libelle()
-                  }
-
-                  // Curseur à droite = plus sensible (seuil de 4,0 g à 1,5 g)
-                  texte("Sensibilité de l'agitation")
-                  curseur(25, ((4.0f - prefs.getFloat("seuil", 2.7f)) * 10).toInt()) {
-                      prefs.edit().putFloat("seuil", 4.0f - it / 10f).apply()
-                  }
-                  if (Torch.niveauMax > 1) {
-                      texte("Intensité lumineuse")
-                      curseur(Torch.niveauMax - 1, prefs.getInt("niveau", Torch.niveauMax) - 1) {
-                          prefs.edit().putInt("niveau", it + 1).apply()
-                          if (Torch.allumee) Torch.regler(this, true, Torch.mode)
-                      }
-                  }
-                  texte("Conçu par Dr RANDRIAMANANTSARA Syritis Candessu")
-                  setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(page) })
+                  // La détection démarre toute seule
+                  startForegroundService(Intent(this, ShakeService::class.java))
 
                   if (Build.VERSION.SDK_INT >= 33)
                       requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                  else demanderBatterie()
+              }
+
+              override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) {
+                  demanderBatterie()
+              }
+
+              private fun demanderBatterie() {
+                  val pm = getSystemService(PowerManager::class.java)
+                  if (!pm.isIgnoringBatteryOptimizations(packageName))
+                      startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                          Uri.parse("package:$packageName")))
               }
 
               private fun afficher() {
                   bouton.text = if (Torch.allumee) "ÉTEINDRE" else "ALLUMER"
-                  service.text = if (ShakeService.actif) "Désactiver l'agitation" else "Activer l'agitation"
               }
 
               override fun onResume() {
                   super.onResume()
                   Torch.onChange = { afficher() }
-                  // Relance le service s'il a été tué par le système
-                  if (!ShakeService.actif &&
-                      getSharedPreferences("torche", 0).getBoolean("actif", false))
-                      startForegroundService(Intent(this, ShakeService::class.java))
-                  service.postDelayed({ afficher() }, 300)
                   afficher()
               }
 
@@ -255,7 +206,7 @@ jobs:
                   val n = Notification.Builder(this, "shake")
                       .setSmallIcon(R.drawable.ic_torche)
                       .setContentTitle("Torche prête")
-                      .setContentText("Secouez 4 fois pour allumer ou éteindre")
+                      .setContentText("Secouez 2 fois pour allumer ou éteindre")
                       .addAction(Notification.Action.Builder(null, "Arrêter", stop).build())
                       .build()
                   if (Build.VERSION.SDK_INT >= 34)
@@ -294,11 +245,11 @@ jobs:
                   if (t - dernier < 1000) return                        // pause après action
                   if (t - (secousses.lastOrNull() ?: 0L) < 150) return  // même secousse
                   secousses.addLast(t)
-                  while (t - secousses.first() > 2500) secousses.removeFirst()
-                  if (secousses.size < 4) return                        // 4 en 2,5 secondes
+                  while (t - secousses.first() > 800) secousses.removeFirst()
+                  if (secousses.size < 2) return                        // 2 en 0,8 seconde
                   secousses.clear()
                   dernier = t
-                  Torch.regler(this, !Torch.allumee, prefs.getInt("action", Torch.FIXE))
+                  Torch.basculer(this)
                   @Suppress("DEPRECATION")
                   getSystemService(Vibrator::class.java)
                       .vibrate(VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE))
@@ -323,34 +274,16 @@ jobs:
           import android.content.Context
           import android.hardware.camera2.CameraCharacteristics
           import android.hardware.camera2.CameraManager
-          import android.os.Build
           import android.os.Handler
           import android.os.Looper
 
           object Torch {
-              const val FIXE = 0
-              const val SOS = 1
-              const val STROBE = 2
-
               var allumee = false
-                  private set
-              var mode = FIXE
-                  private set
-              var niveauMax = 1
                   private set
               var onChange: (() -> Unit)? = null
 
               private var manager: CameraManager? = null
               private var id: String? = null
-              private val handler = Handler(Looper.getMainLooper())
-              private var etape = 0
-
-              // Durées alternées : allumé, éteint, allumé...
-              private val sos = longArrayOf(
-                  200, 200, 200, 200, 200, 600,
-                  600, 200, 600, 200, 600, 600,
-                  200, 200, 200, 200, 200, 1400)
-              private val strobe = longArrayOf(80, 80)
 
               fun init(c: Context) {
                   if (manager != null) return
@@ -360,55 +293,31 @@ jobs:
                       m.getCameraCharacteristics(it)
                           .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
                   }
-                  val cam = id ?: return
-                  if (Build.VERSION.SDK_INT >= 33) {
-                      niveauMax = m.getCameraCharacteristics(cam)
-                          .get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1
-                  }
                   m.registerTorchCallback(object : CameraManager.TorchCallback() {
                       override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
-                          // Suit aussi la torche des réglages rapides
-                          if (cameraId == id && mode == FIXE) {
+                          if (cameraId == id) {
                               allumee = enabled
                               onChange?.invoke()
                           }
                       }
-                  }, handler)
+                  }, Handler(Looper.getMainLooper()))
               }
 
-              private fun flash(on: Boolean, c: Context) {
+              fun regler(c: Context, on: Boolean) {
+                  init(c)
                   val cam = id ?: return
                   try {
-                      val niveau = c.getSharedPreferences("torche", 0).getInt("niveau", niveauMax)
-                      if (on && Build.VERSION.SDK_INT >= 33 && niveauMax > 1) {
-                          manager?.turnOnTorchWithStrengthLevel(cam, niveau.coerceIn(1, niveauMax))
-                      } else manager?.setTorchMode(cam, on)
+                      manager?.setTorchMode(cam, on)
+                      allumee = on
                   } catch (e: Exception) {
                       // Appareil photo utilisé par une autre application
-                  }
-              }
-
-              fun regler(c: Context, on: Boolean, nouveauMode: Int = FIXE) {
-                  init(c)
-                  val app = c.applicationContext
-                  handler.removeCallbacksAndMessages(null)
-                  allumee = on && id != null
-                  mode = if (allumee) nouveauMode else FIXE
-                  if (mode == FIXE) flash(allumee, app) else {
-                      etape = 0
-                      val motif = if (mode == SOS) sos else strobe
-                      handler.post(object : Runnable {
-                          override fun run() {
-                              flash(etape % 2 == 0, app)
-                              handler.postDelayed(this, motif[etape % motif.size])
-                              etape++
-                          }
-                      })
                   }
                   onChange?.invoke()
               }
 
-              fun basculer(c: Context) = regler(c, !allumee)
+              fun basculer(c: Context) {
+                  regler(c, !allumee)
+              }
           }
           FIN_FICHIER
           mkdir -p app/src/main/res/drawable
